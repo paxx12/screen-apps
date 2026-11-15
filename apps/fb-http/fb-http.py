@@ -25,6 +25,8 @@ FBIOGET_FSCREENINFO = 0x4602
 
 SHARE_READ_S = 0.04  # viewers polling within this window reuse the last framebuffer read
 KEEPALIVE_S = 10  # /stream resends the last frame after this long without changes
+FRAME_DELAY_S = 1 / 15  # /stream checks for a new frame at this fixed pace (15fps)
+MIN_FRAME_DELAY_S = 0.02  # minimum idle time per frame when a frame takes longer than FRAME_DELAY_S
 
 class FbVarScreeninfo(ctypes.Structure):
     _fields_ = [
@@ -352,14 +354,16 @@ class ScreenHandler(SimpleHTTPRequestHandler):
         etag, last_sent = None, 0
         try:
             while True:
-                keepalive = time.monotonic() - last_sent >= KEEPALIVE_S
+                frame_time = time.monotonic()
+                keepalive = frame_time - last_sent >= KEEPALIVE_S
                 etag, png_data = self.framebuffer.get_snapshot(None if keepalive else etag)
                 if png_data:
                     self.wfile.write(b'--frame\r\nContent-Type: image/png\r\nContent-Length: %d\r\n\r\n'
                                      % len(png_data) + png_data + b'\r\n')
                     self.wfile.flush()
                     last_sent = time.monotonic()
-                time.sleep(0.05)
+                frame_duration = time.monotonic() - frame_time
+                time.sleep(max(FRAME_DELAY_S - frame_duration, MIN_FRAME_DELAY_S))
         except (BrokenPipeError, ConnectionResetError):
             pass
 

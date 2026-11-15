@@ -45,7 +45,13 @@ let loading = false;
 let errorCount = 0;
 let etag = '';
 let frameCount = 0;
-let lastFpsTime = performance.now();
+
+function showFrame(blob) {
+    const oldUrl = img.src;
+    img.src = URL.createObjectURL(blob);
+    if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
+    frameCount++;
+}
 
 async function updateImage() {
     if (loading) return;
@@ -60,12 +66,7 @@ async function updateImage() {
         if (resp.status === 200) {
             const newEtag = resp.headers.get('ETag');
             if (newEtag) etag = newEtag;
-            const blob = await resp.blob();
-            const url = URL.createObjectURL(blob);
-            const oldUrl = img.src;
-            img.src = url;
-            if (oldUrl.startsWith('blob:')) URL.revokeObjectURL(oldUrl);
-            frameCount++;
+            showFrame(await resp.blob());
             errorCount = 0;
         } else if (resp.status === 304) {
             etag = resp.headers.get('ETag') || etag;
@@ -80,15 +81,114 @@ async function updateImage() {
         img.src = placeholderImg;
     }
     loading = false;
-    const now = performance.now();
-    if (now - lastFpsTime >= 1000) {
-        status.textContent = frameCount + ' fps';
-        frameCount = 0;
-        lastFpsTime = now;
+}
+
+// Reads the multipart stream with fetch() so the auth header is kept
+// (an <img src="stream"> cannot send it). Each part is
+// "--frame", headers, blank line, Content-Length bytes of PNG, CRLF.
+const latin1 = new TextDecoder('latin1');
+const PART = /^--frame\r\n[^]*?Content-Length: (\d+)\r\n\r\n/i;
+const MAX_HEADER = 1024;
+const MAX_FRAME = 1 << 20;
+const STALL_MS = 15000;
+
+async function stream() {
+    // The server sends a frame at least every 10s; 15s of silence means a dead connection.
+    const ctrl = new AbortController();
+    let timer, reader, chunks = [], size = 0;
+
+    function reset() {
+        clearTimeout(timer);
+        timer = setTimeout(() => ctrl.abort(), STALL_MS);
+    }
+
+    function concat() {
+        if (chunks.length === 1) return chunks[0];
+        const out = new Uint8Array(size);
+        let pos = 0;
+        for (const c of chunks) {
+            out.set(c, pos);
+            pos += c.length;
+        }
+        return out;
+    }
+
+    // Returns the first count bytes, or fewer if delimiter ends sooner.
+    async function readBytes(count, delimiter) {
+        while (true) {
+            // Join chunks only when they can hold the result, not on every network chunk.
+            if (size >= count || (delimiter && size)) {
+                const buf = concat();
+                let end = count;
+                if (delimiter) {
+                    const pos = latin1.decode(buf.subarray(0, count)).indexOf(delimiter);
+                    if (pos >= 0) end = pos + delimiter.length;
+                }
+                if (size >= end) {
+                    const rest = buf.subarray(end);
+                    chunks = rest.length ? [rest] : [];
+                    size = rest.length;
+                    return buf.subarray(0, end);
+                }
+                chunks = [buf];
+            }
+            const r = await reader.read();
+            if (r.done) throw new Error('stream closed');
+            reset();
+            chunks.push(r.value);
+            size += r.value.length;
+        }
+    }
+
+    try {
+        reset();
+        const resp = await fetch('stream', {
+            headers: window.getAuthHeaders ? getAuthHeaders() : {},
+            signal: ctrl.signal
+        });
+        if (resp.status === 404) return 'no stream';
+        if (!resp.ok || !resp.body) throw new Error(resp.status);
+        reader = resp.body.getReader();
+        reset();
+
+        while (true) {
+            const header = latin1.decode(await readBytes(MAX_HEADER, '\r\n\r\n'));
+            if (!header.endsWith('\r\n\r\n')) throw new Error('header too large');
+            const match = PART.exec(header);
+            if (!match) throw new Error('bad header');
+
+            const len = Number(match[1]);
+            if (!Number.isSafeInteger(len) || len > MAX_FRAME) throw new Error('frame too big');
+
+            const body = await readBytes(len + 2);
+            if (body[len] !== 13 || body[len + 1] !== 10) throw new Error('bad delimiter');
+            showFrame(new Blob([body.subarray(0, len)], { type: 'image/png' }));
+        }
+    } finally {
+        clearTimeout(timer);
+        ctrl.abort();
+        if (reader) {
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
+        }
     }
 }
 
-setInterval(updateImage, 100);
+// Push stream when available, retry every 1s if it fails or drops;
+// poll /snapshot only when the server has no /stream.
+let fpsTimer, pollTimer;
+function connect() {
+    if (!fpsTimer) {
+        fpsTimer = setInterval(() => {
+            status.textContent = frameCount + ' fps';
+            frameCount = 0;
+        }, 1000);
+    }
+    stream().then(() => {
+        if (!pollTimer) pollTimer = setInterval(updateImage, 100);
+    }, () => setTimeout(connect, 1000));
+}
+window.addEventListener('load', connect);
 
 let dragging = false;
 let dragMoved = false;

@@ -5,11 +5,13 @@
 
 import argparse
 import ctypes
+import errno
 import fcntl
 import hashlib
 import mmap
 import os
 import struct
+import threading
 import time
 import zlib
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -178,6 +180,9 @@ class Framebuffer:
         if self.fd:
             os.close(self.fd)
 
+# A write fails with one of these once the input device has been removed.
+DEVICE_GONE_ERRNOS = (errno.ENODEV, errno.EBADF, errno.EIO)
+
 class TouchInput:
     def __init__(self, device='/dev/input/event0', fb_width=1024, fb_height=600):
         self.device = device
@@ -186,6 +191,10 @@ class TouchInput:
         self.fb_height = fb_height
         self.touch_max_x = 1024
         self.touch_max_y = 600
+        self.open_failed = False
+        # Requests run on separate threads; one lock keeps each frame whole
+        # and serializes reopening the device.
+        self.lock = threading.Lock()
         self._open()
 
     def _open(self):
@@ -193,9 +202,22 @@ class TouchInput:
             self.fd = os.open(self.device, os.O_WRONLY)
             self._get_abs_info()
             log(f"Touch device: {self.device}, range: {self.touch_max_x}x{self.touch_max_y}")
+            self.open_failed = False
         except OSError as e:
-            log(f"Failed to open touch device: {e}")
+            # Logged once per outage: touch requests retry the open each time.
+            if not self.open_failed:
+                log(f"Failed to open touch device: {e}")
+            self.open_failed = True
             self.fd = None
+
+    def _reopen(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        self._open()
 
     def _get_abs_info(self):
         EVIOCGABS = lambda axis: 0x80184540 + axis
@@ -214,66 +236,86 @@ class TouchInput:
             except OSError:
                 pass
 
-    def _write_event(self, ev_type, code, value):
-        if self.fd is None:
-            return
-        tv_sec = int(time.time())
-        tv_usec = int((time.time() % 1) * 1000000)
-        event = struct.pack('llHHi', tv_sec, tv_usec, ev_type, code, value)
-        os.write(self.fd, event)
+    @staticmethod
+    def _pack(events):
+        now = time.time()
+        tv_sec = int(now)
+        tv_usec = int((now % 1) * 1000000)
+        return b''.join(struct.pack('llHHi', tv_sec, tv_usec, ev_type, code, value)
+                        for ev_type, code, value in events)
+
+    def _send(self, events):
+        """Write one frame in a single write. If the device has gone away
+        (the touch controller re-registered, so the old handle answers
+        ENODEV), reopen it by path and send the frame once more."""
+        with self.lock:
+            if self.fd is None:
+                self._open()
+                if self.fd is None:
+                    return False
+            data = self._pack(events)
+            try:
+                os.write(self.fd, data)
+                return True
+            except OSError as e:
+                if e.errno not in DEVICE_GONE_ERRNOS:
+                    raise
+                log(f"Touch write failed ({e}), reopening {self.device}")
+                self._reopen()
+                if self.fd is None:
+                    raise
+                os.write(self.fd, self._pack(events))
+                return True
 
     def _scale(self, x, y):
         touch_x = int(x * self.touch_max_x / self.fb_width)
         touch_y = int(y * self.touch_max_y / self.fb_height)
         return touch_x, touch_y
 
+    def _down_frame(self, touch_x, touch_y):
+        return [
+            (EV_ABS, ABS_MT_SLOT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, 1),
+            (EV_ABS, ABS_MT_POSITION_X, touch_x),
+            (EV_ABS, ABS_MT_POSITION_Y, touch_y),
+            (EV_KEY, BTN_TOUCH, 1),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
+
+    UP_FRAME = [
+        (EV_ABS, ABS_MT_TRACKING_ID, -1),
+        (EV_KEY, BTN_TOUCH, 0),
+        (EV_SYN, SYN_REPORT, 0),
+    ]
+
     def tap(self, x, y):
-        if self.fd is None:
+        touch_x, touch_y = self._scale(x, y)
+        if not self._send(self._down_frame(touch_x, touch_y)):
             log(f"Touch device not available, would tap at ({x}, {y})")
             return
-        touch_x, touch_y = self._scale(x, y)
         log(f"Tap at ({x}, {y}) -> touch ({touch_x}, {touch_y})")
-        self._write_event(EV_ABS, ABS_MT_SLOT, 0)
-        self._write_event(EV_ABS, ABS_MT_TRACKING_ID, 1)
-        self._write_event(EV_ABS, ABS_MT_POSITION_X, touch_x)
-        self._write_event(EV_ABS, ABS_MT_POSITION_Y, touch_y)
-        self._write_event(EV_KEY, BTN_TOUCH, 1)
-        self._write_event(EV_SYN, SYN_REPORT, 0)
         time.sleep(0.05)
-        self._write_event(EV_ABS, ABS_MT_TRACKING_ID, -1)
-        self._write_event(EV_KEY, BTN_TOUCH, 0)
-        self._write_event(EV_SYN, SYN_REPORT, 0)
+        self._send(self.UP_FRAME)
 
     def touch_down(self, x, y):
-        if self.fd is None:
-            return
         touch_x, touch_y = self._scale(x, y)
-        log(f"Touch down at ({x}, {y})")
-        self._write_event(EV_ABS, ABS_MT_SLOT, 0)
-        self._write_event(EV_ABS, ABS_MT_TRACKING_ID, 1)
-        self._write_event(EV_ABS, ABS_MT_POSITION_X, touch_x)
-        self._write_event(EV_ABS, ABS_MT_POSITION_Y, touch_y)
-        self._write_event(EV_KEY, BTN_TOUCH, 1)
-        self._write_event(EV_SYN, SYN_REPORT, 0)
+        if self._send(self._down_frame(touch_x, touch_y)):
+            log(f"Touch down at ({x}, {y})")
 
     def touch_move(self, x, y):
-        if self.fd is None:
-            return
         touch_x, touch_y = self._scale(x, y)
-        self._write_event(EV_ABS, ABS_MT_POSITION_X, touch_x)
-        self._write_event(EV_ABS, ABS_MT_POSITION_Y, touch_y)
-        self._write_event(EV_SYN, SYN_REPORT, 0)
+        self._send([
+            (EV_ABS, ABS_MT_POSITION_X, touch_x),
+            (EV_ABS, ABS_MT_POSITION_Y, touch_y),
+            (EV_SYN, SYN_REPORT, 0),
+        ])
 
     def touch_up(self):
-        if self.fd is None:
-            return
-        log(f"Touch up")
-        self._write_event(EV_ABS, ABS_MT_TRACKING_ID, -1)
-        self._write_event(EV_KEY, BTN_TOUCH, 0)
-        self._write_event(EV_SYN, SYN_REPORT, 0)
+        if self._send(self.UP_FRAME):
+            log(f"Touch up")
 
     def close(self):
-        if self.fd:
+        if self.fd is not None:
             os.close(self.fd)
 
 class ScreenHandler(SimpleHTTPRequestHandler):

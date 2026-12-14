@@ -9,7 +9,9 @@ import fcntl
 import hashlib
 import mmap
 import os
+import socket
 import struct
+import threading
 import time
 import zlib
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -20,6 +22,11 @@ from PIL import Image
 
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
+
+SHARE_READ_S = 0.04  # viewers polling within this window reuse the last framebuffer read
+KEEPALIVE_S = 10  # /stream resends the last frame after this long without changes
+FRAME_DELAY_S = 1 / 15  # /stream checks for a new frame at this fixed pace (15fps)
+MIN_FRAME_DELAY_S = 0.02  # minimum idle time per frame when a frame takes longer than FRAME_DELAY_S
 
 class FbVarScreeninfo(ctypes.Structure):
     _fields_ = [
@@ -129,6 +136,7 @@ class Framebuffer:
         self._cache_raw = None
         self._cache_png = None
         self._cache_time = 0
+        self._lock = threading.Lock()
         self._open()
 
     def _open(self):
@@ -150,27 +158,34 @@ class Framebuffer:
         log(f"Framebuffer: {self.width}x{self.height} ({self.virtual_width}x{self.virtual_height} virtual) @ {self.bpp}bpp, line_length={self.line_length}")
 
     def get_snapshot(self, client_etag=None):
-        vinfo = FbVarScreeninfo()
-        fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, vinfo)
-        offset = vinfo.yoffset * self.line_length
-
-        self.mm.seek(offset)
-        raw = self.mm.read(self.line_length * self.height)
-        raw_hash = hashlib.md5(raw).hexdigest()[:16]
+        raw_hash, png_data = self._cached_read()
         if client_etag and client_etag == raw_hash:
             return raw_hash, None
-        if raw_hash == self._cache_hash and self._cache_png:
-            return raw_hash, self._cache_png
-        if self.bpp == 32:
-            img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGRX', self.line_length)
-        elif self.bpp == 16:
-            img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGR;16', self.line_length)
-        else:
-            img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGR', self.line_length)
-        png_data = self.encode_png(img)
-        self._cache_hash = raw_hash
-        self._cache_png = png_data
         return raw_hash, png_data
+
+    def _cached_read(self, force=False, cache_duration_s=SHARE_READ_S):
+        # All viewers share one framebuffer read: re-read at most every cache_duration_s.
+        with self._lock:
+            if not force and time.monotonic() - self._cache_time < cache_duration_s:
+                return self._cache_hash, self._cache_png
+
+            vinfo = FbVarScreeninfo()
+            fcntl.ioctl(self.fd, FBIOGET_VSCREENINFO, vinfo)
+            offset = vinfo.yoffset * self.line_length
+
+            raw = self.mm[offset:offset + self.line_length * self.height]
+            raw_hash = hashlib.md5(raw).hexdigest()[:16]
+            if raw_hash != self._cache_hash or not self._cache_png:
+                if self.bpp == 32:
+                    img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGRX', self.line_length)
+                elif self.bpp == 16:
+                    img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGR;16', self.line_length)
+                else:
+                    img = Image.frombytes('RGB', (self.width, self.height), raw, 'raw', 'BGR', self.line_length)
+                self._cache_png = self.encode_png(img)
+                self._cache_hash = raw_hash
+            self._cache_time = time.monotonic()
+            return self._cache_hash, self._cache_png
 
     def close(self):
         if self.mm:
@@ -291,6 +306,8 @@ class ScreenHandler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == '/snapshot':
             self.handle_snapshot()
+        elif path == '/stream':
+            self.handle_stream()
         else:
             super().do_GET()
 
@@ -321,6 +338,34 @@ class ScreenHandler(SimpleHTTPRequestHandler):
         except Exception as e:
             log(f"Snapshot error: {e}")
             self.send_error(500, str(e))
+
+    def handle_stream(self):
+        # MJPEG-style multipart stream with PNG parts, pushed whenever the screen changes.
+        # multipart/mixed, not x-mixed-replace: WebKit (Safari, every iOS browser) fails a
+        # fetch() of an x-mixed-replace body with "Load failed". The parts are identical.
+        # The last frame is resent after KEEPALIVE_S without changes so idle proxies keep the connection.
+        self.send_response(200)
+        self.send_header('Content-Type', 'multipart/mixed; boundary=frame')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        # Small send buffer so a slow client gets the newest frame, not a backlog.
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        etag, last_sent = None, 0
+        try:
+            while True:
+                frame_time = time.monotonic()
+                keepalive = frame_time - last_sent >= KEEPALIVE_S
+                etag, png_data = self.framebuffer.get_snapshot(None if keepalive else etag)
+                if png_data:
+                    self.wfile.write(b'--frame\r\nContent-Type: image/png\r\nContent-Length: %d\r\n\r\n'
+                                     % len(png_data) + png_data + b'\r\n')
+                    self.wfile.flush()
+                    last_sent = time.monotonic()
+                frame_duration = time.monotonic() - frame_time
+                time.sleep(max(FRAME_DELAY_S - frame_duration, MIN_FRAME_DELAY_S))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def handle_touch(self, query):
         try:
@@ -384,6 +429,7 @@ def main():
     log(f"  PNG encoder: {args.png_encoder}")
     log(f"  GET  /           - HTML viewer")
     log(f"  GET  /snapshot   - PNG snapshot")
+    log(f"  GET  /stream     - multipart PNG stream, pushed on change")
     log(f"  POST /touch?x=&y= - Send touch event")
 
     try:
